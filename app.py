@@ -15,10 +15,20 @@ ICON_INSTALL_DIR = ICON_THEME_ROOT / "scalable/status"
 
 
 class NotesApp:
-    def __init__(self):
+    def __init__(self, once: bool = False):
+        """`once`: launched per toggle instead of running as a daemon — the
+        process shows the panel straight away and exits when it hides, so
+        there's no tray icon (nothing would be left to own it between shows).
+        """
+        self._once = once
         self.panel = NotesPanel()
         self.panel.hide()
-        self._build_tray()
+        if once:
+            # _hide() has already flushed the save and stored the geometry by
+            # the time it calls hide(), so quitting here loses nothing.
+            self.panel.connect("hide", lambda *_: Gtk.main_quit())
+        else:
+            self._build_tray()
 
     def _install_icon(self):
         # The shell only recolors a tray icon it can look up *by name* in an icon
@@ -69,4 +79,6 @@ class NotesApp:
 
     def run(self):
         self._setup_signals()
+        if self._once:
+            self.panel.toggle()
         Gtk.main()

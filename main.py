@@ -14,4 +14,4 @@ sys.path.insert(0, str(Path(__file__).parent))
 from app import NotesApp
 
 if __name__ == "__main__":
-    NotesApp().run()
+    NotesApp(once="--once" in sys.argv[1:]).run()
