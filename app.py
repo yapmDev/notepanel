@@ -2,6 +2,7 @@ import gi
 import os
 import shutil
 import signal
+import socket
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator
@@ -14,21 +15,30 @@ ICON_THEME_ROOT = Path.home() / ".local/share/icons/hicolor"
 ICON_INSTALL_DIR = ICON_THEME_ROOT / "scalable/status"
 
 
+def _notify_ready():
+    """Tell systemd the service is up (the unit is Type=notify).
+
+    Sent once the SIGUSR1 handler is in, not at process start: SIGUSR1's
+    default action is to terminate, so a trigger that starts the service and
+    then signals it must not get there first. With Type=notify `systemctl
+    start` blocks until this arrives. Outside systemd there's no NOTIFY_SOCKET
+    and this does nothing.
+    """
+    addr = os.environ.pop("NOTIFY_SOCKET", None)
+    if not addr:
+        return
+    if addr.startswith("@"):  # abstract namespace
+        addr = "\0" + addr[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.connect(addr)
+        sock.sendall(b"READY=1")
+
+
 class NotesApp:
-    def __init__(self, once: bool = False):
-        """`once`: launched per toggle instead of running as a daemon — the
-        process shows the panel straight away and exits when it hides, so
-        there's no tray icon (nothing would be left to own it between shows).
-        """
-        self._once = once
+    def __init__(self):
         self.panel = NotesPanel()
         self.panel.hide()
-        if once:
-            # _hide() has already flushed the save and stored the geometry by
-            # the time it calls hide(), so quitting here loses nothing.
-            self.panel.connect("hide", lambda *_: Gtk.main_quit())
-        else:
-            self._build_tray()
+        self._build_tray()
 
     def _install_icon(self):
         # The shell only recolors a tray icon it can look up *by name* in an icon
@@ -79,6 +89,5 @@ class NotesApp:
 
     def run(self):
         self._setup_signals()
-        if self._once:
-            self.panel.toggle()
+        _notify_ready()
         Gtk.main()
