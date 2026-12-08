@@ -300,14 +300,13 @@ class NotesPanel(Gtk.Window):
         self.text_view.connect("style-updated", lambda _w: self._sync_find_colors())
         text_scroll.add(self.text_view)
 
-        wk_settings = WebKit2.Settings()
-        wk_settings.set_enable_javascript(False)
-        wk_settings.set_enable_plugins(False)
-        self.web_view = WebKit2.WebView.new_with_settings(wk_settings)
-        self.web_view.set_vexpand(True)
+        # The preview's WebView is built on demand (_render_preview) and torn
+        # down again (_drop_preview): WebKit's helper processes are most of
+        # this long-lived process's memory, and they're only needed while a
+        # preview is actually on screen.
+        self.web_view = None
 
         self.editor_stack.add_named(text_scroll, "editor")
-        self.editor_stack.add_named(self.web_view, "preview")
         self.editor_stack.set_visible_child_name("editor")
 
         # The note's title and tag live here, not in the buffer: the file
@@ -645,6 +644,8 @@ class NotesPanel(Gtk.Window):
         if note:
             self._load_note_in_editor(note)
         else:
+            if self._preview_mode:
+                self._on_toggle_preview(None)
             self._clear_editor()
             self._show_list_view()
 
@@ -767,10 +768,7 @@ class NotesPanel(Gtk.Window):
         self._sync_tag_choices()
         self._set_meta(note["title"], note["tag"])
         if self._preview_mode:
-            self.web_view.load_html(
-                preview_mod.build_preview_html(self._preview_source(), self.get_style_context()),
-                "file:///",
-            )
+            self._render_preview()
         self._show_editor_view()
 
     def _set_meta(self, title: str, tag: str):
@@ -977,23 +975,50 @@ class NotesPanel(Gtk.Window):
 
     # --- preview ---
 
+    def _render_preview(self):
+        """Show the current note rendered, creating the WebView if needed.
+
+        Each view gets its own ephemeral WebContext: with the shared default
+        one, destroying the view ends the WebProcess but the NetworkProcess
+        lives on for the context's lifetime — i.e. the whole process's.
+        """
+        if self.web_view is None:
+            wk_settings = WebKit2.Settings()
+            wk_settings.set_enable_javascript(False)
+            wk_settings.set_enable_plugins(False)
+            self.web_view = WebKit2.WebView(
+                web_context=WebKit2.WebContext.new_ephemeral(), settings=wk_settings
+            )
+            self.web_view.set_vexpand(True)
+            self.editor_stack.add_named(self.web_view, "preview")
+            self.web_view.show()
+        self.web_view.load_html(
+            preview_mod.build_preview_html(self._preview_source(), self.get_style_context()),
+            "file:///",
+        )
+        self.editor_stack.set_visible_child_name("preview")
+
+    def _drop_preview(self):
+        """Destroy the WebView, which takes WebKit's helper processes with it."""
+        if self.web_view is not None:
+            self.editor_stack.remove(self.web_view)
+            self.web_view.destroy()
+            self.web_view = None
+
     def _on_toggle_preview(self, btn):
         self._preview_mode = not self._preview_mode
         self._close_find_bar()
         self.btn_find.set_sensitive(not self._preview_mode)
         self.meta_row.set_visible(not self._preview_mode)
         if self._preview_mode:
-            self.web_view.load_html(
-                preview_mod.build_preview_html(self._preview_source(), self.get_style_context()),
-                "file:///",
-            )
-            self.editor_stack.set_visible_child_name("preview")
+            self._render_preview()
             self.btn_preview.set_image(
                 Gtk.Image.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
             )
             self.btn_preview.set_tooltip_text("Edit")
         else:
             self.editor_stack.set_visible_child_name("editor")
+            self._drop_preview()
             self.btn_preview.set_image(
                 Gtk.Image.new_from_icon_name("view-reveal-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
             )
@@ -1198,6 +1223,10 @@ class NotesPanel(Gtk.Window):
             # window counted from here — dismissing the panel is the last
             # interaction with it, not the last keystroke.
             notes_mod.set_last_note_path(self._current_path)
+        # A hidden panel needs no renderer. _preview_mode stays as it was, so a
+        # note reopened by _restore_last_note comes back rendered (and rebuilds
+        # the view then).
+        self._drop_preview()
         self.hide()
 
     def _request_focus(self):
