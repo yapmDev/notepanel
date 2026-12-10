@@ -1,7 +1,7 @@
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gtk, Gdk, Pango
+from gi.repository import Adw, Gtk, Gdk, Pango
 import settings as settings_mod
 
 
@@ -284,7 +284,7 @@ class TrashRow(Gtk.ListBoxRow):
         self.set_child(row_box)
 
 
-class SettingsDialog(Gtk.Window):
+class SettingsDialog(Adw.Window):
     def __init__(self, parent, on_change, on_reset_size=None):
         # A normal window with the default decoration, which carries the
         # title; transient for the panel so the Shell keeps it on top of it.
@@ -350,7 +350,11 @@ class SettingsDialog(Gtk.Window):
         btn_reset_size.connect("clicked", self._on_reset_size)
         root.append(btn_reset_size)
 
-        self.set_child(root)
+        # The frame Lyra has: a flat header bar on the window's own ground, no
+        # separator line under it — what Adw.ToolbarView gives by default.
+        toolbar = Adw.ToolbarView(content=root)
+        toolbar.add_top_bar(Adw.HeaderBar())
+        self.set_content(toolbar)
 
     def _on_key_press(self, _controller, keyval, _keycode, _state):
         if keyval == Gdk.KEY_Escape:

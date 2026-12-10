@@ -1,7 +1,7 @@
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gtk, Gdk, Gio, GLib, GObject
+from gi.repository import Adw, Gtk, Gdk, Gio, GLib, GObject
 from pathlib import Path
 import time
 import notes as notes_mod
@@ -34,7 +34,7 @@ def _default_note_title() -> str:
     return time.strftime("New Note Title %Y-%m-%d %H:%M:%S")
 
 
-class NotesPanel(Gtk.Window):
+class NotesPanel(Adw.Window):
     def __init__(self):
         super().__init__()
         self.set_title("Notes")
@@ -422,7 +422,11 @@ class NotesPanel(Gtk.Window):
         root.append(self.main_stack)
         root.append(bottom_bar)
 
-        self.set_child(root)
+        # The frame Lyra has: a flat header bar on the window's own ground, no
+        # separator line under it — what Adw.ToolbarView gives by default.
+        toolbar = Adw.ToolbarView(content=root)
+        toolbar.add_top_bar(Adw.HeaderBar())
+        self.set_content(toolbar)
 
     @staticmethod
     def _on_focus_leave(widget, handler):
