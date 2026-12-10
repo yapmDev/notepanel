@@ -1,52 +1,49 @@
 import gi
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib
 
 import settings as settings_mod
 
+# The size the panel opens at. Where it opens is the compositor's call — a
+# native Wayland window can't place itself — so only the size is ours: the
+# one the user last left it at, or else a share of the monitor they are
+# working on.
 
-def get_target_geometry() -> tuple[int, int, int, int]:
+# The focused window's monitor is the Shell's to know. The Focus Monitor
+# extension (focus-monitor@yapmdev, ~/Projects/gnome-focus-monitor) answers
+# over D-Bus on the Shell's own connection; without it, the first monitor
+# GDK lists decides.
+SHELL_BUS_NAME = "org.gnome.Shell"
+SHELL_OBJECT_PATH = "/org/gnome/Shell/Extensions/FocusMonitor"
+SHELL_INTERFACE = "dev.yapm.FocusMonitor1"
+SHELL_TIMEOUT_MS = 250
+
+
+def _monitor_size() -> tuple[int, int]:
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        reply = bus.call_sync(
+            SHELL_BUS_NAME, SHELL_OBJECT_PATH, SHELL_INTERFACE, "GetGeometry",
+            None, GLib.VariantType("(iiii)"), Gio.DBusCallFlags.NO_AUTO_START,
+            SHELL_TIMEOUT_MS, None,
+        )
+        _x, _y, w, h = reply.unpack()
+        if w > 0 and h > 0:
+            return w, h
+    except GLib.Error:
+        pass
+    monitors = Gdk.Display.get_default().get_monitors()
+    if monitors.get_n_items():
+        geo = monitors.get_item(0).get_geometry()
+        return geo.width, geo.height
+    return 1920, 1080
+
+
+def get_target_size() -> tuple[int, int]:
+    """(width, height) to open the panel at."""
     prefs = settings_mod.load_settings()
-
-    display = Gdk.Display.get_default()
-    monitor = display.get_primary_monitor() or display.get_monitor(0)
-    geo = monitor.get_geometry()
-    work = monitor.get_workarea()
-    has_work = work.height > 0
-
-    if None not in (
-        prefs["last_x"], prefs["last_y"], prefs["last_width"], prefs["last_height"]
-    ):
-        w = prefs["last_width"]
-        h = prefs["last_height"]
-        area_x = work.x if has_work else geo.x
-        area_y = work.y if has_work else geo.y
-        area_w = work.width if has_work else geo.width
-        area_h = work.height if has_work else geo.height
-        x = min(max(prefs["last_x"], area_x), area_x + area_w - w)
-        y = min(max(prefs["last_y"], area_y), area_y + area_h - h)
-        return x, y, w, h
-
-    corner = prefs["corner"]
-    width_ratio = prefs["width_percent"] / 100
-    height_ratio = prefs["height_percent"] / 100
-
-    top = work.y if has_work else geo.y
-    bottom_area_end = (work.y + work.height) if has_work else (geo.y + geo.height)
-
-    w = int(geo.width * width_ratio)
-    h = int((work.height if has_work else geo.height) * height_ratio)
-
-    if corner == "center":
-        x = geo.x + (geo.width - w) // 2
-        y = top + (bottom_area_end - top - h) // 2
-    else:
-        x = geo.x if "left" in corner else geo.x + geo.width - w
-        y = top if "top" in corner else bottom_area_end - h
-
-    return x, y, w, h
-
-
-def apply_geometry(window, x: int, y: int, w: int, h: int):
-    window.resize(w, h)
-    window.move(x, y)
+    if prefs["last_width"] and prefs["last_height"]:
+        return prefs["last_width"], prefs["last_height"]
+    mw, mh = _monitor_size()
+    return (int(mw * prefs["width_percent"] / 100),
+            int(mh * prefs["height_percent"] / 100))

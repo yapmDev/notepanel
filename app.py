@@ -3,11 +3,11 @@ import os
 import shutil
 import signal
 import socket
-gi.require_version("Gtk", "3.0")
-gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib
 from pathlib import Path
 from panel import NotesPanel
+from tray import Tray
 
 ICON_NAME = "notepanel-symbolic"
 ICON_SOURCE = Path(__file__).parent / "assets" / f"{ICON_NAME}.svg"
@@ -36,15 +36,16 @@ def _notify_ready():
 
 class NotesApp:
     def __init__(self):
+        Gtk.init()
+        self._loop = GLib.MainLoop()
         self.panel = NotesPanel()
-        self.panel.hide()
         self._build_tray()
 
     def _install_icon(self):
         # The shell only recolors a tray icon it can look up *by name* in an icon
-        # theme, so the symbolic SVG has to be installed into hicolor — passing
-        # it by path (set_icon_theme_path) yields a plain file icon that stays
-        # whatever color the file happens to be.
+        # theme, so the symbolic SVG has to be installed into hicolor — handing
+        # it over by path yields a plain file icon that stays whatever color the
+        # file happens to be.
         target = ICON_INSTALL_DIR / ICON_SOURCE.name
         if target.exists() and target.read_bytes() == ICON_SOURCE.read_bytes():
             return
@@ -54,31 +55,21 @@ class NotesApp:
         # cache is newer than the theme root, and writing into a subdirectory
         # does not touch that root — so a stale cache would hide the icon.
         os.utime(ICON_THEME_ROOT)
-        Gtk.IconTheme.get_default().rescan_if_needed()
 
     def _build_tray(self):
         self._install_icon()
-        self.tray = AppIndicator.Indicator.new(
-            "notepanel", ICON_NAME, AppIndicator.IndicatorCategory.APPLICATION_STATUS
+        # Left and middle click toggle the panel; right click is the menu.
+        self.tray = Tray(
+            "notepanel", "Notes", ICON_NAME,
+            [("Open notes", self.panel.toggle),
+             None,
+             ("Stop service", self._quit)],
+            on_activate=self.panel.toggle,
+            on_secondary_activate=self.panel.toggle,
         )
-        self.tray.set_status(AppIndicator.IndicatorStatus.ACTIVE)
-        self.tray.set_title("Notes")
 
-        # left or right click → menu (libayatana exports no Activate method, so
-        # the shell has nothing to bind a plain click to)
-        menu = Gtk.Menu()
-        item_open = Gtk.MenuItem(label="Open notes")
-        item_open.connect("activate", lambda _: self.panel.toggle())
-        menu.append(item_open)
-        menu.append(Gtk.SeparatorMenuItem())
-        item_quit = Gtk.MenuItem(label="Stop service")
-        item_quit.connect("activate", lambda _: Gtk.main_quit())
-        menu.append(item_quit)
-        menu.show_all()
-        self.tray.set_menu(menu)
-
-        # middle click → toggle straight away, skipping the menu
-        self.tray.set_secondary_activate_target(item_open)
+    def _quit(self):
+        self._loop.quit()
 
     def _setup_signals(self):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_sigusr1)
@@ -90,4 +81,4 @@ class NotesApp:
     def run(self):
         self._setup_signals()
         _notify_ready()
-        Gtk.main()
+        self._loop.run()

@@ -4,6 +4,9 @@ from pathlib import Path
 SETTINGS_DIR = Path.home() / ".config" / "notepanel"
 SETTINGS_PATH = SETTINGS_DIR / "settings.json"
 
+# Where the panel used to open. Kept only so an older settings.json still
+# validates: on Wayland the compositor places the window, so the corner (and
+# last_x/last_y) are no longer read by anything.
 CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left", "center")
 
 # The two shapes the notes list can take — the trash, being the same list
@@ -70,10 +73,8 @@ def save_settings(settings: dict):
     SETTINGS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def save_geometry(x: int, y: int, w: int, h: int):
+def save_size(w: int, h: int):
     settings = load_settings()
-    settings["last_x"] = x
-    settings["last_y"] = y
     settings["last_width"] = w
     settings["last_height"] = h
     save_settings(settings)

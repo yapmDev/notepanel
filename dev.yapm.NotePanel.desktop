@@ -9,7 +9,7 @@ Exec=/home/yapmdev/Projects/notepanel/toggle_panel_trigger.sh
 Icon=accessories-text-editor
 Terminal=false
 StartupNotify=false
-# main.py sets this program name, which GDK puts in the window's WM_CLASS.
+# main.py sets this program name, which GDK uses as the window's Wayland app_id.
 StartupWMClass=dev.yapm.NotePanel
 Categories=Utility;
 Keywords=notes;note;markdown;notepad;memo;

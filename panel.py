@@ -1,16 +1,13 @@
 import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-gi.require_version("GdkX11", "3.0")
-gi.require_version("WebKit2", "4.1")
-from gi.repository import Gtk, Gdk, GdkX11, GLib, WebKit2
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gtk, Gdk, Gio, GLib, GObject
 from pathlib import Path
 import time
 import notes as notes_mod
 import preview as preview_mod
 import geometry as geometry_mod
 import settings as settings_mod
-from undo import UndoStack
 from widgets import NoteRow, NoteCard, TrashRow, TrashCard, SettingsDialog, add_classes
 
 # Ids for the two tag-filter entries that aren't tags themselves. Uppercase is
@@ -39,12 +36,11 @@ def _default_note_title() -> str:
 
 class NotesPanel(Gtk.Window):
     def __init__(self):
-        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        super().__init__()
         self.set_name("panel-root")
         self.set_title("Notes")
         self.set_decorated(True)
         self.set_resizable(True)
-        self.set_type_hint(Gdk.WindowTypeHint.NORMAL)
 
         self._current_path: Path | None = None
         # The untouched default title of a new note, if that's what the entry
@@ -52,7 +48,6 @@ class NotesPanel(Gtk.Window):
         self._default_title: str | None = None
         self._save_timeout: int | None = None
         self._notes: list[dict] = []
-        self._pending_position = False
         self._hidden_at: float = 0.0
         self._focus_lost_at: float = 0.0
         self._hide_timeout: int | None = None
@@ -70,6 +65,9 @@ class NotesPanel(Gtk.Window):
         # None = every tag, "" = only untagged, otherwise that one tag.
         self._tag_filter: str | None = None
         self._tag_filter_items: list[tuple[str, int]] = []
+        # The dropdown's rows, as filter ids (_TAG_ALL, _TAG_NONE or a tag),
+        # in the order the model lists their labels.
+        self._tag_filter_ids: list[str] = []
         self._tag_choices: list[str] = []
         self._suppress_tag_filter = False
         self._suppress_meta_save = False
@@ -78,13 +76,17 @@ class NotesPanel(Gtk.Window):
         self._build_ui()
         self._refresh_notes()
         self._restore_last_note()
-        self._position_panel()
+        self._apply_size()
 
-        self.connect("key-press-event", self._on_key_press)
-        self.connect("map-event", self._on_map_event)
-        self.connect("delete-event", self._on_delete_event)
-        self.connect("focus-out-event", self._on_focus_out)
-        self.connect("focus-in-event", self._on_focus_in)
+        # Capture phase: the window sees a key before the focused widget, as
+        # GTK3's key-press-event on the toplevel did — Escape has to reach the
+        # back navigation even from inside a search entry.
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key_press)
+        self.add_controller(keys)
+        self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_active_changed)
 
     def _load_css(self):
         # style.css @imports base.css, the design system, so one provider
@@ -92,8 +94,8 @@ class NotesPanel(Gtk.Window):
         css_path = Path(__file__).parent / "style.css"
         provider = Gtk.CssProvider()
         provider.load_from_path(str(css_path))
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(),
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
             provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
@@ -103,12 +105,10 @@ class NotesPanel(Gtk.Window):
         root.set_name("panel-root")
 
         # The search row and the bottom bar belong to the list view only, and
-        # are hidden while the editor is up — no_show_all so the panel's
-        # show_all() on every toggle can't override the current view's state.
-        search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        # are hidden while the editor is up.
+        search_box = Gtk.CenterBox()
         search_box.set_name("toolbar")
         add_classes(search_box, "ds-bar")
-        search_box.set_no_show_all(True)
         self.search_box = search_box
         self.search = Gtk.SearchEntry()
         self.search.set_name("search-entry")
@@ -120,12 +120,12 @@ class NotesPanel(Gtk.Window):
 
         # Sits in the search row, left of the (centered) entry. Rebuilt from
         # the tags actually in use — see _sync_tag_filter().
-        self.tag_filter = Gtk.ComboBoxText()
+        self.tag_filter = Gtk.DropDown.new_from_strings([])
         add_classes(self.tag_filter, "ds-combo", "ds-caption")
         self.tag_filter.set_tooltip_text("Filter by tag")
         self.tag_filter.set_valign(Gtk.Align.CENTER)
-        self.tag_filter.connect("changed", self._on_tag_filter_changed)
-        search_box.pack_start(self.tag_filter, False, False, 0)
+        self.tag_filter.connect("notify::selected", self._on_tag_filter_changed)
+        search_box.set_start_widget(self.tag_filter)
 
         # Holds the far-right slot of the search row, past the status count.
         # It belongs with the tag filter at the other end rather than in the
@@ -136,30 +136,25 @@ class NotesPanel(Gtk.Window):
         self.btn_view_toggle = Gtk.Button()
         add_classes(self.btn_view_toggle, "ds-button", "ds-button-icon")
         self.btn_view_toggle.set_valign(Gtk.Align.CENTER)
-        # One image swapped in place rather than a fresh one per toggle: an
-        # image set on a button later has to be shown again itself, and the
-        # search row's no_show_all means nothing else would ever do it.
-        self._view_toggle_icon = Gtk.Image()
-        self.btn_view_toggle.set_image(self._view_toggle_icon)
         self.btn_view_toggle.connect("clicked", self._on_toggle_notes_view)
         self._sync_view_toggle()
-        # pack_end fills right-to-left, so this claims the end of the row and
-        # the status count then sits to its left.
-        search_box.pack_end(self.btn_view_toggle, False, False, 0)
 
         # Sits in the search row between the (centered) entry and the view
         # toggle, and centers itself in whatever that gap turns out to be: it
         # takes the leftover space of the row (expand) and centers its text in
         # it (xalign), so the count keeps its own place as the panel is
         # resized instead of hugging the button or the entry. Shown only when
-        # the list has results — no_show_all so the panel's show_all() can't
-        # override the hidden state set by _refresh_notes/_refresh_trash, and
-        # while hidden it claims none of that space either.
+        # the list has results.
         self.status_label = Gtk.Label(label="", xalign=0.5)
         self.status_label.set_name("status-label")
         add_classes(self.status_label, "ds-caption", "ds-text-muted")
-        self.status_label.set_no_show_all(True)
-        search_box.pack_end(self.status_label, True, True, 0)
+        self.status_label.set_hexpand(True)
+        self.status_label.set_visible(False)
+        search_end = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        search_end.set_hexpand(True)
+        search_end.append(self.status_label)
+        search_end.append(self.btn_view_toggle)
+        search_box.set_end_widget(search_end)
 
         list_scroll = Gtk.ScrolledWindow()
         list_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -169,7 +164,7 @@ class NotesPanel(Gtk.Window):
         add_classes(self.list_box, "ds-transparent")
         self.list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.list_box.connect("row-activated", self._on_row_activated)
-        list_scroll.add(self.list_box)
+        list_scroll.set_child(self.list_box)
 
         grid_scroll = Gtk.ScrolledWindow()
         add_classes(grid_scroll, "ds-transparent")
@@ -188,7 +183,7 @@ class NotesPanel(Gtk.Window):
         add_classes(self.grid_box, "ds-transparent")
         self.grid_box.set_homogeneous(True)
         self.grid_box.set_valign(Gtk.Align.START)
-        grid_scroll.add(self.grid_box)
+        grid_scroll.set_child(self.grid_box)
 
         # The two shapes of the same notes list. A stack rather than one
         # container repacked in place: each keeps its own scroll position, and
@@ -204,23 +199,23 @@ class NotesPanel(Gtk.Window):
 
         # The editor's own actions live in the shared bottom bar (built below),
         # next to the same "← Back" button the trash uses.
-        self.btn_copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        self.btn_copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
         add_classes(self.btn_copy, "ds-button", "ds-button-icon")
         self.btn_copy.set_tooltip_text("Copy")
         self.btn_copy.connect("clicked", self._on_copy)
 
-        self.btn_select_all = Gtk.Button.new_from_icon_name("edit-select-all-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        self.btn_select_all = Gtk.Button.new_from_icon_name("edit-select-all-symbolic")
         add_classes(self.btn_select_all, "ds-button", "ds-button-icon")
         self.btn_select_all.set_tooltip_text("Select all")
         self.btn_select_all.connect("clicked", self._on_select_all)
 
-        self.btn_find = Gtk.Button.new_from_icon_name("edit-find-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        self.btn_find = Gtk.Button.new_from_icon_name("edit-find-symbolic")
         add_classes(self.btn_find, "ds-button", "ds-button-icon")
         self.btn_find.set_tooltip_text("Find in note")
         self.btn_find.connect("clicked", self._on_toggle_find)
 
         self._preview_mode = False
-        self.btn_preview = Gtk.Button.new_from_icon_name("view-reveal-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        self.btn_preview = Gtk.Button.new_from_icon_name("view-reveal-symbolic")
         add_classes(self.btn_preview, "ds-button", "ds-button-icon")
         self.btn_preview.set_tooltip_text("Preview")
         self.btn_preview.connect("clicked", self._on_toggle_preview)
@@ -236,39 +231,41 @@ class NotesPanel(Gtk.Window):
         self.find_entry.set_hexpand(True)
         self.find_entry.connect("search-changed", self._on_find_changed)
         self.find_entry.connect("activate", self._on_find_next)
-        self.find_entry.connect("key-press-event", self._on_find_key_press)
+        # Capture: the entry's own text would take Shift+Enter as activate.
+        find_keys = Gtk.EventControllerKey()
+        find_keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        find_keys.connect("key-pressed", self._on_find_key_press)
+        self.find_entry.add_controller(find_keys)
 
         self.find_count_label = Gtk.Label(label="", xalign=0)
         self.find_count_label.set_name("find-count")
         add_classes(self.find_count_label, "ds-caption", "ds-text-muted")
 
-        btn_find_prev = Gtk.Button.new_from_icon_name("go-up-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        btn_find_prev = Gtk.Button.new_from_icon_name("go-up-symbolic")
         add_classes(btn_find_prev, "ds-button", "ds-button-icon")
         btn_find_prev.set_tooltip_text("Previous match")
         btn_find_prev.connect("clicked", self._on_find_prev)
 
-        btn_find_next = Gtk.Button.new_from_icon_name("go-down-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        btn_find_next = Gtk.Button.new_from_icon_name("go-down-symbolic")
         add_classes(btn_find_next, "ds-button", "ds-button-icon")
         btn_find_next.set_tooltip_text("Next match")
         btn_find_next.connect("clicked", self._on_find_next)
 
-        btn_find_close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        btn_find_close = Gtk.Button.new_from_icon_name("window-close-symbolic")
         add_classes(btn_find_close, "ds-button", "ds-button-icon")
         btn_find_close.set_tooltip_text("Close")
         btn_find_close.connect("clicked", self._on_toggle_find)
 
-        find_bar.pack_start(self.find_entry, True, True, 0)
-        find_bar.pack_start(self.find_count_label, False, False, 0)
-        find_bar.pack_start(btn_find_prev, False, False, 0)
-        find_bar.pack_start(btn_find_next, False, False, 0)
-        find_bar.pack_start(btn_find_close, False, False, 0)
+        for widget in (self.find_entry, self.find_count_label,
+                       btn_find_prev, btn_find_next, btn_find_close):
+            find_bar.append(widget)
 
         self.find_revealer = Gtk.Revealer()
         # Slides up from the bottom of the editor, right above the bar holding
         # the button that opened it.
         self.find_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
         self.find_revealer.set_reveal_child(False)
-        self.find_revealer.add(find_bar)
+        self.find_revealer.set_child(find_bar)
 
         self._find_matches: list[tuple[int, int]] = []
         self._find_index = -1
@@ -289,16 +286,17 @@ class NotesPanel(Gtk.Window):
         self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         text_buf = self.text_view.get_buffer()
         text_buf.connect("changed", self._on_content_changed)
-        # GTK 3 gives a text buffer no undo of its own; this records one.
-        self.undo_stack = UndoStack(text_buf)
+        # Undo is the buffer's own (Ctrl+Z / Ctrl+Shift+Z in the text view);
+        # every programmatic fill goes through _set_body, which makes it
+        # irreversible so one note's history never leaks into the next.
+        text_buf.set_enable_undo(True)
         # Colours come from the theme (base.css's highlight tokens) and are
-        # re-read whenever it changes: a text tag is not a CSS node, so nothing
+        # re-read on every search: a text tag is not a CSS node, so nothing
         # would restyle it on its own.
         self.find_tag = text_buf.create_tag("find-match")
         self.find_tag_current = text_buf.create_tag("find-match-current")
         self._sync_find_colors()
-        self.text_view.connect("style-updated", lambda _w: self._sync_find_colors())
-        text_scroll.add(self.text_view)
+        text_scroll.set_child(self.text_view)
 
         # The preview's WebView is built on demand (_render_preview) and torn
         # down again (_drop_preview): WebKit's helper processes are most of
@@ -312,12 +310,10 @@ class NotesPanel(Gtk.Window):
         # The note's title and tag live here, not in the buffer: the file
         # still stores them on its first line ("Title :: tag"), but the editor
         # shows only the body, so this row is the only place to edit them.
-        # no_show_all so the panel's show_all() can't reveal it over the
-        # preview, which renders the title as its own H1 instead.
+        # Hidden over the preview, which renders the title as its own H1.
         meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         meta_row.set_name("meta-row")
         add_classes(meta_row, "ds-view")
-        meta_row.set_no_show_all(True)
         self.meta_row = meta_row
 
         self.title_entry = Gtk.Entry()
@@ -325,25 +321,37 @@ class NotesPanel(Gtk.Window):
         self.title_entry.set_placeholder_text("Title")
         self.title_entry.set_hexpand(True)
         self.title_entry.connect("activate", self._on_title_activate)
-        self.title_entry.connect("focus-out-event", self._on_meta_focus_out)
+        self._on_focus_leave(self.title_entry, self._on_meta_focus_out)
 
-        self.tag_combo = Gtk.ComboBoxText.new_with_entry()
+        # The tag: an entry to type one, and an arrow whose menu offers the
+        # tags already in use (_sync_tag_choices) — an entry-with-a-list, in
+        # the spirit of GTK3's combo with an entry, which GTK4 deprecated.
+        self.tag_combo = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.tag_combo.set_name("meta-tag")
         add_classes(self.tag_combo, "ds-inline-combo")
-        self.tag_combo.connect("changed", self._on_tag_combo_changed)
-        tag_entry = self.tag_combo.get_child()
-        add_classes(tag_entry, "ds-inline-entry", "ds-caption")
-        tag_entry.set_placeholder_text("tag")
-        tag_entry.set_width_chars(10)
-        tag_entry.connect("activate", self._on_tag_activate)
-        tag_entry.connect("focus-out-event", self._on_meta_focus_out)
+        self.tag_entry = Gtk.Entry()
+        add_classes(self.tag_entry, "ds-inline-entry", "ds-caption")
+        self.tag_entry.set_placeholder_text("tag")
+        self.tag_entry.set_width_chars(10)
+        self.tag_entry.connect("activate", self._on_tag_activate)
+        self._on_focus_leave(self.tag_entry, self._on_meta_focus_out)
+        self.tag_menu_button = Gtk.MenuButton()
+        self.tag_menu_button.set_has_frame(False)
+        self.tag_menu_button.set_tooltip_text("Tags in use")
+        self.tag_combo.append(self.tag_entry)
+        self.tag_combo.append(self.tag_menu_button)
+        pick_tag = Gio.SimpleAction.new("pick-tag", GLib.VariantType.new("s"))
+        pick_tag.connect("activate", self._on_tag_picked)
+        actions = Gio.SimpleActionGroup()
+        actions.add_action(pick_tag)
+        self.insert_action_group("panel", actions)
 
-        meta_row.pack_start(self.title_entry, True, True, 0)
-        meta_row.pack_start(self.tag_combo, False, False, 0)
+        meta_row.append(self.title_entry)
+        meta_row.append(self.tag_combo)
 
-        editor_box.pack_start(meta_row, False, False, 0)
-        editor_box.pack_start(self.editor_stack, True, True, 0)
-        editor_box.pack_start(self.find_revealer, False, False, 0)
+        editor_box.append(meta_row)
+        editor_box.append(self.editor_stack)
+        editor_box.append(self.find_revealer)
 
         # The list and the editor are separate destinations, not panes sharing
         # the panel's height: only one is on screen at a time.
@@ -359,12 +367,6 @@ class NotesPanel(Gtk.Window):
         self.main_stack.set_vhomogeneous(False)
         self.main_stack.add_named(self.list_stack, "list")
         self.main_stack.add_named(editor_box, "editor")
-        # A stack can only switch to a child that is visible itself, and the
-        # window's show_all() doesn't run until the first toggle() — show both
-        # pages now so switching works before that (e.g. reopening the last
-        # note during __init__). The stack still shows only one at a time.
-        self.list_stack.show_all()
-        editor_box.show_all()
         self.main_stack.set_visible_child_name("list")
 
         # bottom bar — the single navigation surface: the same "← Back" button
@@ -373,7 +375,6 @@ class NotesPanel(Gtk.Window):
         bottom_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         bottom_bar.set_name("bottom-bar")
         add_classes(bottom_bar, "ds-bar", "ds-divider-top")
-        bottom_bar.set_no_show_all(True)
         self.bottom_bar = bottom_bar
 
         self.btn_new = Gtk.Button(label="+ New note")
@@ -381,15 +382,12 @@ class NotesPanel(Gtk.Window):
         add_classes(self.btn_new, "ds-button", "ds-button-accent")
         self.btn_new.connect("clicked", self._on_new_note)
 
-        self.btn_open_trash = Gtk.Button()
+        self.btn_open_trash = Gtk.Button.new_from_icon_name("user-trash-symbolic")
         add_classes(self.btn_open_trash, "ds-button", "ds-button-icon")
-        self.btn_open_trash.set_image(
-            Gtk.Image.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
-        )
         self.btn_open_trash.set_tooltip_text("Trash")
         self.btn_open_trash.connect("clicked", self._on_open_trash)
 
-        self.btn_settings = Gtk.Button.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
+        self.btn_settings = Gtk.Button.new_from_icon_name("emblem-system-symbolic")
         add_classes(self.btn_settings, "ds-button", "ds-button-icon")
         self.btn_settings.set_tooltip_text("Settings")
         self.btn_settings.connect("clicked", self._on_open_settings)
@@ -408,58 +406,47 @@ class NotesPanel(Gtk.Window):
         bar_separator.set_name("bar-separator")
         add_classes(bar_separator, "ds-separator")
 
-        bottom_bar.pack_start(self.btn_back, False, False, 0)
-        bottom_bar.pack_start(self.btn_new, True, True, 0)
-        # pack_end fills right-to-left, so this lists the end group from its
-        # rightmost slot inward: settings keeps the far-right slot in every
-        # view, then the separator, then the current view's own actions (only
-        # one view's buttons are visible at a time).
-        bottom_bar.pack_end(self.btn_settings, False, False, 0)
-        bottom_bar.pack_end(bar_separator, False, False, 0)
-        bottom_bar.pack_end(self.btn_preview, False, False, 0)
-        bottom_bar.pack_end(self.btn_find, False, False, 0)
-        bottom_bar.pack_end(self.btn_select_all, False, False, 0)
-        bottom_bar.pack_end(self.btn_copy, False, False, 0)
-        bottom_bar.pack_end(self.btn_empty_trash, False, False, 0)
-        bottom_bar.pack_end(self.btn_open_trash, False, False, 0)
+        self.btn_new.set_hexpand(True)
+        # Takes the room the new-note button leaves when it isn't there, so the
+        # end group keeps its place at the right (_update_bottom_bar).
+        self._bar_spacer = Gtk.Box()
+        self._bar_spacer.set_hexpand(True)
+        # Left to right: back, new note (or the spacer), then the current
+        # view's own actions (only one view's buttons are visible at a time),
+        # the separator, and settings in the far-right slot of every view.
+        for widget in (self.btn_back, self.btn_new, self._bar_spacer,
+                       self.btn_open_trash, self.btn_empty_trash,
+                       self.btn_copy, self.btn_select_all, self.btn_find,
+                       self.btn_preview, bar_separator, self.btn_settings):
+            bottom_bar.append(widget)
 
-        root.pack_start(search_box, False, False, 0)
-        root.pack_start(self.main_stack, True, True, 0)
-        root.pack_start(bottom_bar, False, False, 0)
+        root.append(search_box)
+        root.append(self.main_stack)
+        root.append(bottom_bar)
 
-        # search_box/bottom_bar are no_show_all (toggled via show()/hide()),
-        # which blocks show_all() from ever reaching their children — show them
-        # once here so they're ready whenever their bar becomes visible. That
-        # same blocking is what lets _update_bottom_bar() own per-mode
-        # visibility from now on: no later show_all() can undo its hides.
-        for bar in (search_box, bottom_bar, meta_row):
-            for child in bar.get_children():
-                child.show_all()
+        self.set_child(root)
 
-        self.add(root)
+    @staticmethod
+    def _on_focus_leave(widget, handler):
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", lambda _c: handler(widget))
+        widget.add_controller(focus)
 
-    def _position_panel(self):
+    def _apply_size(self):
         self.set_size_request(280, 200)
-        x, y, w, h = geometry_mod.get_target_geometry()
-        self.resize(w, h)
+        w, h = geometry_mod.get_target_size()
+        self.set_default_size(w, h)
 
-    def _on_map_event(self, widget, event):
-        if self._pending_position:
-            self._pending_position = False
-            x, y, w, h = geometry_mod.get_target_geometry()
-            geometry_mod.apply_geometry(self, x, y, w, h)
-            GLib.timeout_add(80, lambda: geometry_mod.apply_geometry(self, x, y, w, h) or False)
-        return False
+    def _save_size(self):
+        # Only the size: where the window was is the compositor's, and a
+        # native Wayland client is never told.
+        w, h = self.get_width(), self.get_height()
+        if w > 1 and h > 1:
+            settings_mod.save_size(w, h)
 
-    def _save_geometry(self):
-        x, y = self.get_position()
-        w, h = self.get_size()
-        settings_mod.save_geometry(x, y, w, h)
-
-    def _reset_geometry(self):
+    def _reset_size(self):
         settings_mod.reset_geometry()
-        x, y, w, h = geometry_mod.get_target_geometry()
-        geometry_mod.apply_geometry(self, x, y, w, h)
+        self._apply_size()
 
     def _refresh_notes(self, query: str = ""):
         self._list_dirty = False
@@ -494,18 +481,15 @@ class NotesPanel(Gtk.Window):
             self._layout_grid()
         else:
             for note in self._notes:
-                self.list_box.add(NoteRow(note, self._delete_note_by_path, show_tag=show_tag))
+                self.list_box.append(NoteRow(note, self._delete_note_by_path, show_tag=show_tag))
 
         self._set_status_count(len(self._notes))
 
     def _clear_note_containers(self):
-        for child in self.list_box.get_children():
-            self.list_box.remove(child)
-        for card in self._grid_cards:
-            card.destroy()
+        self.list_box.remove_all()
         self._grid_cards = []
-        for column in self.grid_box.get_children():
-            column.destroy()
+        for column in self._grid_columns:
+            self.grid_box.remove(column)
         self._grid_columns = []
 
     def _layout_grid(self):
@@ -513,31 +497,31 @@ class NotesPanel(Gtk.Window):
 
         Greedy shortest-column packing is what keeps the columns near enough
         the same length without giving any card a height of its own: each is
-        measured at the width it will actually get (`get_preferred_height_for_
-        width`, the same question GTK asks when allocating it), so a card is
+        measured at the width it will actually get (`measure` for that width,
+        the same question GTK asks when allocating it), so a card is
         exactly as tall as its own title and preview and the one beside it is
         free to be a different height. Called only on a change of cards, the
         column count being fixed — a resize just makes the same columns wider.
         """
-        width = self.grid_scroll.get_allocated_width()
+        width = self.grid_scroll.get_width()
         if width <= 1:
             # Before the first allocation — the panel may still be hidden.
-            width = geometry_mod.get_target_geometry()[2]
+            width = geometry_mod.get_target_size()[0]
 
         self._grid_columns = []
         for _ in range(_GRID_COLS):
             column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             column.set_valign(Gtk.Align.START)
-            self.grid_box.pack_start(column, True, True, 0)
-            column.show()
+            column.set_hexpand(True)
+            self.grid_box.append(column)
             self._grid_columns.append(column)
 
         col_width = max(1, width // _GRID_COLS)
         heights = [0] * _GRID_COLS
         for card in self._grid_cards:
             shortest = heights.index(min(heights))
-            self._grid_columns[shortest].pack_start(card, False, False, 0)
-            heights[shortest] += card.get_preferred_height_for_width(col_width)[1]
+            self._grid_columns[shortest].append(card)
+            heights[shortest] += card.measure(Gtk.Orientation.VERTICAL, col_width)[1]
 
     def _apply_notes_view(self):
         """Point the list stack at the shape the notes are set to be shown in.
@@ -553,10 +537,8 @@ class NotesPanel(Gtk.Window):
         """The button offers the shape the list is *not* in, so its icon is
         the other view rather than the current one."""
         grid = self._notes_view == "grid"
-        self._view_toggle_icon.set_from_icon_name(
-            "view-list-symbolic" if grid else "view-grid-symbolic",
-            Gtk.IconSize.SMALL_TOOLBAR,
-        )
+        self.btn_view_toggle.set_icon_name(
+            "view-list-symbolic" if grid else "view-grid-symbolic")
         self.btn_view_toggle.set_tooltip_text("List view" if grid else "Grid view")
 
     def _on_toggle_notes_view(self, btn):
@@ -581,17 +563,22 @@ class NotesPanel(Gtk.Window):
         self._tag_filter_items = items
 
         self._suppress_tag_filter = True
-        self.tag_filter.remove_all()
-        self.tag_filter.append(_TAG_ALL, "All")
+        ids, labels = [_TAG_ALL], ["All"]
         for tag, count in items:
             if tag:
-                self.tag_filter.append(tag, f"{tag} ({count})")
+                ids.append(tag)
+                labels.append(f"{tag} ({count})")
             else:
-                self.tag_filter.append(_TAG_NONE, f"Untagged ({count})")
-        if not self.tag_filter.set_active_id(self._filter_id()):
+                ids.append(_TAG_NONE)
+                labels.append(f"Untagged ({count})")
+        self._tag_filter_ids = ids
+        self.tag_filter.set_model(Gtk.StringList.new(labels))
+        current = self._filter_id()
+        if current not in ids:
             # The filtered tag is gone from every note — fall back to All.
             self._tag_filter = None
-            self.tag_filter.set_active_id(_TAG_ALL)
+            current = _TAG_ALL
+        self.tag_filter.set_selected(ids.index(current))
         self._suppress_tag_filter = False
 
     def _filter_id(self) -> str:
@@ -599,10 +586,13 @@ class NotesPanel(Gtk.Window):
             return _TAG_ALL
         return _TAG_NONE if self._tag_filter == "" else self._tag_filter
 
-    def _on_tag_filter_changed(self, combo):
+    def _on_tag_filter_changed(self, combo, _pspec):
         if self._suppress_tag_filter:
             return
-        active_id = combo.get_active_id()
+        index = combo.get_selected()
+        if index >= len(self._tag_filter_ids):
+            return
+        active_id = self._tag_filter_ids[index]
         if active_id == _TAG_ALL:
             self._tag_filter = None
         elif active_id == _TAG_NONE:
@@ -617,16 +607,12 @@ class NotesPanel(Gtk.Window):
         if tags == self._tag_choices:
             return
         self._tag_choices = tags
-        self._suppress_meta_save = True
-        # remove_all() clears the combo's entry too — put its text back.
-        tag_entry = self.tag_combo.get_child()
-        current = tag_entry.get_text()
-        self.tag_combo.remove_all()
-        self.tag_combo.append_text(_UNTAGGED_TEXT)
-        for tag in tags:
-            self.tag_combo.append_text(tag)
-        tag_entry.set_text(current)
-        self._suppress_meta_save = False
+        menu = Gio.Menu()
+        for tag in [_UNTAGGED_TEXT, *tags]:
+            item = Gio.MenuItem.new(tag, None)
+            item.set_action_and_target_value("panel.pick-tag", GLib.Variant("s", tag))
+            menu.append_item(item)
+        self.tag_menu_button.set_menu_model(menu)
 
     def _restore_last_note(self):
         """Open the last note if it's still recent, otherwise show the list.
@@ -660,19 +646,19 @@ class NotesPanel(Gtk.Window):
         if self._list_dirty and not self._trash_mode:
             self._refresh_notes(self.search.get_text())
         self.main_stack.set_visible_child_name("list")
-        self.search_box.show()
+        self.search_box.set_visible(True)
         self._update_bottom_bar()
-        self.bottom_bar.show()
+        self.bottom_bar.set_visible(True)
         self.search.grab_focus()
 
     def _show_editor_view(self):
         self.main_stack.set_visible_child_name("editor")
-        self.search_box.hide()
+        self.search_box.set_visible(False)
         # The preview renders the title as an H1 of its own, so the meta row
         # would only repeat it there.
         self.meta_row.set_visible(not self._preview_mode)
         self._update_bottom_bar()
-        self.bottom_bar.show()
+        self.bottom_bar.set_visible(True)
         self.text_view.grab_focus()
 
     def _update_bottom_bar(self):
@@ -685,6 +671,7 @@ class NotesPanel(Gtk.Window):
         list_mode = not editing and not self._trash_mode
         self.btn_back.set_visible(not list_mode)
         self.btn_new.set_visible(list_mode)
+        self._bar_spacer.set_visible(not list_mode)
         self.btn_open_trash.set_visible(list_mode)
         self.btn_empty_trash.set_visible(self._trash_mode and not editing)
         for btn in (self.btn_copy, self.btn_select_all, self.btn_find, self.btn_preview):
@@ -723,30 +710,26 @@ class NotesPanel(Gtk.Window):
             self._layout_grid()
         else:
             for note in trash_notes:
-                self.list_box.add(TrashRow(note, self._restore_note, self._delete_permanently))
+                self.list_box.append(TrashRow(note, self._restore_note, self._delete_permanently))
 
         self._set_status_count(len(trash_notes), prefix="Trash · ")
 
     def _set_status_count(self, count: int, prefix: str = ""):
         if count:
             self.status_label.set_text(f"{prefix}{count} note{'s' if count != 1 else ''}")
-            self.status_label.show()
+            self.status_label.set_visible(True)
         else:
             self.status_label.set_text("")
-            self.status_label.hide()
+            self.status_label.set_visible(False)
 
     def _clear_editor(self):
         self._close_find_bar()
         # A pending save would otherwise fire against the emptied buffer and
         # write it back over the note (or create a blank one).
         self._cancel_pending_save()
-        buf = self.text_view.get_buffer()
-        buf.handler_block_by_func(self._on_content_changed)
-        buf.set_text("")
-        buf.handler_unblock_by_func(self._on_content_changed)
         # Emptying the buffer isn't an edit to undo — and undoing across it
         # would put the closed note's body back under whatever opens next.
-        self.undo_stack.reset()
+        self._set_body("")
         self._set_meta("", "")
         self._current_path = None
         self._default_title = None
@@ -758,24 +741,30 @@ class NotesPanel(Gtk.Window):
         self._default_title = None
         if not self._trash_mode:
             notes_mod.set_last_note_path(self._current_path)
-        buf = self.text_view.get_buffer()
-        buf.handler_block_by_func(self._on_content_changed)
         # Only the body: the first line is the header, and it belongs to the
         # meta row above the buffer.
-        buf.set_text(note["body"])
-        buf.handler_unblock_by_func(self._on_content_changed)
-        self.undo_stack.reset()
+        self._set_body(note["body"])
         self._sync_tag_choices()
         self._set_meta(note["title"], note["tag"])
         if self._preview_mode:
             self._render_preview()
         self._show_editor_view()
 
+    def _set_body(self, text: str):
+        """Fill the buffer from code: not an edit (no autosave) and not
+        something to undo — the history starts over with each note."""
+        buf = self.text_view.get_buffer()
+        buf.handler_block_by_func(self._on_content_changed)
+        buf.begin_irreversible_action()
+        buf.set_text(text)
+        buf.end_irreversible_action()
+        buf.handler_unblock_by_func(self._on_content_changed)
+
     def _set_meta(self, title: str, tag: str):
         """Fill the meta row without it reading as a user edit."""
         self._suppress_meta_save = True
         self.title_entry.set_text(title)
-        self.tag_combo.get_child().set_text(tag or _UNTAGGED_TEXT)
+        self.tag_entry.set_text(tag or _UNTAGGED_TEXT)
         self._suppress_meta_save = False
 
     def _preview_source(self) -> str:
@@ -816,7 +805,7 @@ class NotesPanel(Gtk.Window):
         buf = self.text_view.get_buffer()
         body = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
         title = self.title_entry.get_text().strip()
-        tag = self.tag_combo.get_child().get_text()
+        tag = self.tag_entry.get_text()
         if notes_mod.normalize_tag(tag) == _UNTAGGED_TEXT:
             tag = ""
         if not title:
@@ -865,14 +854,13 @@ class NotesPanel(Gtk.Window):
         self._cancel_pending_save()
         self._do_save()
 
-    def _on_meta_focus_out(self, widget, event):
+    def _on_meta_focus_out(self, widget):
         # GTK keeps painting an entry's selection once it loses focus, so the
         # select-all a new note opens with would stay highlighted while the
         # caret is already down in the body. Collapse it to the caret.
         pos = widget.get_position()
         widget.select_region(pos, pos)
         self._save_meta()
-        return False
 
     def _on_title_activate(self, entry):
         self._save_meta()
@@ -882,22 +870,20 @@ class NotesPanel(Gtk.Window):
         self._save_meta()
         self.text_view.grab_focus()
 
-    def _on_tag_combo_changed(self, combo):
-        # Only fires for picks from the list; typing in the combo's entry
-        # goes to that entry's own signals, and waits for focus-out/Enter.
-        if combo.get_active() != -1:
-            self._save_meta()
+    def _on_tag_picked(self, _action, value):
+        # A pick from the menu commits at once; typing in the entry waits for
+        # focus-out/Enter.
+        self.tag_entry.set_text(value.get_string())
+        self._save_meta()
 
     def _on_open_settings(self, btn):
-        dialog = SettingsDialog(self._apply_settings, self._reset_geometry)
-        dialog.show_all()
+        dialog = SettingsDialog(self, self._apply_settings, self._reset_size)
         dialog.present()
 
     def _apply_settings(self, new_settings, changed_key=None):
-        if changed_key in ("corner", "width_percent", "height_percent"):
+        if changed_key in ("width_percent", "height_percent"):
             settings_mod.clear_remembered_geometry()
-        x, y, w, h = geometry_mod.get_target_geometry()
-        geometry_mod.apply_geometry(self, x, y, w, h)
+            self._apply_size()
 
     def _on_search(self, entry):
         if not self._trash_mode:
@@ -912,11 +898,7 @@ class NotesPanel(Gtk.Window):
         self._cancel_pending_save()
         self._current_path = None
         notes_mod.set_last_note_path(None)
-        buf = self.text_view.get_buffer()
-        buf.handler_block_by_func(self._on_content_changed)
-        buf.set_text("")
-        buf.handler_unblock_by_func(self._on_content_changed)
-        self.undo_stack.reset()
+        self._set_body("")
         self._sync_tag_choices()
         # A note started while the list is filtered by a tag inherits it —
         # that filter is the category the user is currently working in.
@@ -978,31 +960,29 @@ class NotesPanel(Gtk.Window):
     def _render_preview(self):
         """Show the current note rendered, creating the WebView if needed.
 
-        Each view gets its own ephemeral WebContext: with the shared default
-        one, destroying the view ends the WebProcess but the NetworkProcess
-        lives on for the context's lifetime — i.e. the whole process's.
+        Each view gets its own ephemeral NetworkSession, so that nothing of
+        WebKit's is left running once the view is dropped.
         """
         if self.web_view is None:
-            wk_settings = WebKit2.Settings()
+            WebKit = _webkit()
+            wk_settings = WebKit.Settings()
             wk_settings.set_enable_javascript(False)
-            wk_settings.set_enable_plugins(False)
-            self.web_view = WebKit2.WebView(
-                web_context=WebKit2.WebContext.new_ephemeral(), settings=wk_settings
+            self.web_view = WebKit.WebView(
+                network_session=WebKit.NetworkSession.new_ephemeral(), settings=wk_settings
             )
             self.web_view.set_vexpand(True)
             self.editor_stack.add_named(self.web_view, "preview")
-            self.web_view.show()
         self.web_view.load_html(
-            preview_mod.build_preview_html(self._preview_source(), self.get_style_context()),
+            preview_mod.build_preview_html(self._preview_source(), self),
             "file:///",
         )
         self.editor_stack.set_visible_child_name("preview")
 
     def _drop_preview(self):
-        """Destroy the WebView, which takes WebKit's helper processes with it."""
+        """Drop the WebView, ending WebKit's helper processes with it."""
         if self.web_view is not None:
+            self.web_view.terminate_web_process()
             self.editor_stack.remove(self.web_view)
-            self.web_view.destroy()
             self.web_view = None
 
     def _on_toggle_preview(self, btn):
@@ -1012,16 +992,12 @@ class NotesPanel(Gtk.Window):
         self.meta_row.set_visible(not self._preview_mode)
         if self._preview_mode:
             self._render_preview()
-            self.btn_preview.set_image(
-                Gtk.Image.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
-            )
+            self.btn_preview.set_icon_name("document-edit-symbolic")
             self.btn_preview.set_tooltip_text("Edit")
         else:
             self.editor_stack.set_visible_child_name("editor")
             self._drop_preview()
-            self.btn_preview.set_image(
-                Gtk.Image.new_from_icon_name("view-reveal-symbolic", Gtk.IconSize.SMALL_TOOLBAR)
-            )
+            self.btn_preview.set_icon_name("view-reveal-symbolic")
             self.btn_preview.set_tooltip_text("Preview")
 
     # --- find in note ---
@@ -1066,6 +1042,7 @@ class NotesPanel(Gtk.Window):
     def _run_find(self, query: str):
         buf = self.text_view.get_buffer()
         self._clear_find_highlights()
+        self._sync_find_colors()
         if not query:
             self.find_count_label.set_text("")
             return
@@ -1107,9 +1084,9 @@ class NotesPanel(Gtk.Window):
         if self._find_matches:
             self._goto_find_match(self._find_index - 1)
 
-    def _on_find_key_press(self, entry, event):
-        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            mods = event.state & Gtk.accelerator_get_default_mod_mask()
+    def _on_find_key_press(self, _controller, keyval, _keycode, state):
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            mods = state & Gtk.accelerator_get_default_mod_mask()
             if mods == Gdk.ModifierType.SHIFT_MASK:
                 self._on_find_prev()
                 return True
@@ -1117,11 +1094,13 @@ class NotesPanel(Gtk.Window):
 
     def _on_copy(self, btn):
         buf = self.text_view.get_buffer()
+        clipboard = self.get_clipboard()
         if buf.get_has_selection():
-            buf.copy_clipboard(Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD))
+            buf.copy_clipboard(clipboard)
         else:
             text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
-            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+            clipboard.set_content(Gdk.ContentProvider.new_for_value(
+                GObject.Value(GObject.TYPE_STRING, text)))
 
     def _on_select_all(self, btn):
         buf = self.text_view.get_buffer()
@@ -1129,25 +1108,11 @@ class NotesPanel(Gtk.Window):
         self.text_view.grab_focus()
 
     def _undo_target(self) -> bool:
-        """Whether Ctrl+Z belongs to the body right now.
-
-        The history covers the buffer only: the title and tag entries are
-        plain GTK 3 widgets with no undo of their own, and the find entry
-        isn't the note. Unless the text view itself has the focus the
-        shortcut has to pass through untouched. That also covers preview
-        mode and a trashed note, where the view is hidden or read-only.
-        """
+        """Whether an undo shortcut belongs to the body right now: only while
+        the text view itself has the focus and is editable — the title, tag
+        and find entries have their own, and a preview or a trashed note has
+        nothing to undo."""
         return self.text_view.has_focus() and self.text_view.get_editable()
-
-    def _on_undo(self):
-        self.undo_stack.undo()
-        self.text_view.scroll_mark_onscreen(self.text_view.get_buffer().get_insert())
-        return True
-
-    def _on_redo(self):
-        self.undo_stack.redo()
-        self.text_view.scroll_mark_onscreen(self.text_view.get_buffer().get_insert())
-        return True
 
     def _on_content_changed(self, buf):
         self._schedule_save()
@@ -1160,8 +1125,8 @@ class NotesPanel(Gtk.Window):
             self._clear_editor()
         self._refresh_notes(self.search.get_text())
 
-    def _on_key_press(self, widget, event):
-        if event.keyval == Gdk.KEY_Escape:
+    def _on_key_press(self, _controller, keyval, _keycode, state):
+        if keyval == Gdk.KEY_Escape:
             if self.find_revealer.get_reveal_child():
                 self._close_find_bar()
                 return True
@@ -1172,49 +1137,49 @@ class NotesPanel(Gtk.Window):
                 self._on_back(None)
                 return True
             self._hide()
-            return None
-        # Ctrl+Z / Ctrl+Shift+Z (and Ctrl+Y, for the other habit). The window
-        # sees keys before the focused widget, so the guard is what keeps the
-        # shortcut from firing while the caret is somewhere else.
-        mods = event.state & Gtk.accelerator_get_default_mod_mask()
-        key = Gdk.keyval_to_lower(event.keyval)
-        ctrl = Gdk.ModifierType.CONTROL_MASK
-        if key == Gdk.KEY_z and mods == ctrl and self._undo_target():
-            return self._on_undo()
-        if key == Gdk.KEY_z and mods == ctrl | Gdk.ModifierType.SHIFT_MASK and self._undo_target():
-            return self._on_redo()
-        if key == Gdk.KEY_y and mods == ctrl and self._undo_target():
-            return self._on_redo()
+            return True
+        # Ctrl+Z and Ctrl+Shift+Z are the text view's own; Ctrl+Y, the other
+        # habit for redo, is not, so it is added here for the body.
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if (Gdk.keyval_to_lower(keyval) == Gdk.KEY_y
+                and mods == Gdk.ModifierType.CONTROL_MASK and self._undo_target()):
+            self.text_view.get_buffer().redo()
+            self.text_view.scroll_mark_onscreen(self.text_view.get_buffer().get_insert())
+            return True
+        return False
 
-    def _on_delete_event(self, widget, event):
+    def _on_close_request(self, _window):
         self._hide()
         return True
 
-    def _on_focus_out(self, widget, event):
+    def _on_active_changed(self, _window, _pspec):
+        if self.is_active():
+            if self._hide_timeout:
+                GLib.source_remove(self._hide_timeout)
+                self._hide_timeout = None
+            return
         self._focus_lost_at = time.monotonic()
-        if not settings_mod.load_settings()["hide_on_focus_out"]:
-            return False
+        if not self.get_visible() or not settings_mod.load_settings()["hide_on_focus_out"]:
+            return
+        # A window of our own taking the focus (the settings dialog) is not
+        # the user leaving the panel.
+        if any(w.is_active() for w in Gtk.Window.list_toplevels() if w is not self):
+            return
         if self._hide_timeout:
             GLib.source_remove(self._hide_timeout)
         self._hide_timeout = GLib.timeout_add(200, self._hide_after_focus_out)
-        return False
-
-    def _on_focus_in(self, widget, event):
-        if self._hide_timeout:
-            GLib.source_remove(self._hide_timeout)
-            self._hide_timeout = None
-        return False
 
     def _hide_after_focus_out(self):
         self._hide_timeout = None
-        self._hide()
+        if not self.is_active():
+            self._hide()
         return False
 
     def _hide(self):
         # Dismissing the panel is a transition point: commit the debounced save
         # now, or the next show would reload the note from a stale file.
         self._flush_save()
-        self._save_geometry()
+        self._save_size()
         self._hidden_at = time.monotonic()
         if self._trash_mode:
             self._on_close_trash(None)
@@ -1227,42 +1192,51 @@ class NotesPanel(Gtk.Window):
         # note reopened by _restore_last_note comes back rendered (and rebuilds
         # the view then).
         self._drop_preview()
-        self.hide()
+        self.set_visible(False)
 
     def _request_focus(self):
-        gdk_win = self.get_window()
-        if gdk_win:
-            try:
-                ts = GdkX11.x11_get_server_time(gdk_win)
-            except Exception:
-                ts = Gdk.CURRENT_TIME
-            gdk_win.focus(ts)
         if self._in_editor_view():
             self.text_view.grab_focus()
         else:
             self.search.grab_focus()
+        return False
 
-    def toggle(self):
+    def _present(self, token: str | None):
+        """Map the panel with the focus. A window that is already up can't
+        take the focus back on Wayland without a token the compositor issued
+        for a user action — but a window being mapped gets it, so raising one
+        that is up but buried goes through an unmap first, which keeps
+        everything in it."""
+        if self.get_visible():
+            self.set_visible(False)
+        if token:
+            self.set_startup_id(token)
+        self.present()
+        GLib.idle_add(self._request_focus)
+
+    def toggle(self, token: str | None = None):
         if self.get_visible():
             # Without keep-above the panel stays visible but buried behind
             # whatever window took the focus, which reads as "hidden" — in that
             # case the toggle must raise it, not hide it. The focus-out caused
             # by the tray click itself lands a few ms before this call, so a
             # very recent focus loss still counts as "was on top".
-            if not self.has_toplevel_focus() and time.monotonic() - self._focus_lost_at > 0.3:
-                self.present()
-                GLib.idle_add(self._request_focus)
+            if not self.is_active() and time.monotonic() - self._focus_lost_at > 0.3:
+                self._present(token)
                 return
             self._hide()
         else:
             if time.monotonic() - self._hidden_at < 0.3:
                 return
-            x, y, w, h = geometry_mod.get_target_geometry()
-            self.resize(w, h)
-            self.move(x, y)
-            self._pending_position = True
+            self._apply_size()
             self._refresh_notes(self.search.get_text())
             self._restore_last_note()
-            self.show_all()
-            self.present()
-            GLib.idle_add(self._request_focus)
+            self._present(token)
+
+
+def _webkit():
+    """WebKitGTK 6, the GTK4 one — loaded on the first preview, so the panel
+    itself starts (and runs) without it."""
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import WebKit
+    return WebKit

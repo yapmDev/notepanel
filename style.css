@@ -70,14 +70,14 @@
 }
 
 /* The tag takes the same accent it has as a prefix in the notes list, on
-   every part of the combo — the arrow included, in every state. */
+   every part of the field — the arrow included, in every state. */
 #meta-tag,
 #meta-tag entry,
-#meta-tag button,
-#meta-tag button:hover,
-#meta-tag button:focus,
-#meta-tag button:active,
-#meta-tag button:checked {
+#meta-tag menubutton > button,
+#meta-tag menubutton > button:hover,
+#meta-tag menubutton > button:focus,
+#meta-tag menubutton > button:active,
+#meta-tag menubutton > button:checked {
     color: @ds_accent;
 }
 
