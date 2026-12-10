@@ -14,12 +14,6 @@
 
 @import url("base.css");
 
-#panel-root {
-    background-color: @ds_window_bg;
-    border-left: 1px solid @ds_border;
-}
-
-
 /* ---- list view ---------------------------------------------- */
 
 #toolbar {

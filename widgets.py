@@ -286,12 +286,12 @@ class TrashRow(Gtk.ListBoxRow):
 
 class SettingsDialog(Gtk.Window):
     def __init__(self, parent, on_change, on_reset_size=None):
-        super().__init__(transient_for=parent)
+        # A normal window with the default decoration, which carries the
+        # title; transient for the panel so the Shell keeps it on top of it.
+        super().__init__(transient_for=parent, title="Panel settings")
         self._on_change_cb = on_change
         self._on_reset_size_cb = on_reset_size
-        self.set_decorated(False)
         self.set_resizable(False)
-        add_classes(self, "ds-dialog")
 
         self._prefs = settings_mod.load_settings()
         self._build_ui()
@@ -302,10 +302,6 @@ class SettingsDialog(Gtk.Window):
     def _build_ui(self):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         root.set_name("settings-body")
-
-        title = Gtk.Label(label="Panel settings", xalign=0)
-        add_classes(title, "ds-title")
-        root.append(title)
 
         width_label = Gtk.Label(label="Width (%)", xalign=0)
         add_classes(width_label, "ds-text-secondary")

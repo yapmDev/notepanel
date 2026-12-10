@@ -37,7 +37,6 @@ def _default_note_title() -> str:
 class NotesPanel(Gtk.Window):
     def __init__(self):
         super().__init__()
-        self.set_name("panel-root")
         self.set_title("Notes")
         self.set_decorated(True)
         self.set_resizable(True)
@@ -102,7 +101,6 @@ class NotesPanel(Gtk.Window):
 
     def _build_ui(self):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        root.set_name("panel-root")
 
         # The search row and the bottom bar belong to the list view only, and
         # are hidden while the editor is up.
