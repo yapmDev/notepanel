@@ -292,6 +292,9 @@ class SettingsDialog(Adw.Window):
         self._on_change_cb = on_change
         self._on_reset_size_cb = on_reset_size
         self.set_resizable(False)
+        # Any size request lifts Adw.Window's default minimum (360×200), so
+        # the dialog is as big as its content, as it was as a Gtk.Window.
+        self.set_size_request(-1, 1)
 
         self._prefs = settings_mod.load_settings()
         self._build_ui()
