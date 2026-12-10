@@ -325,8 +325,7 @@ class NotesPanel(Adw.Window):
         # tags already in use (_sync_tag_choices) — an entry-with-a-list, in
         # the spirit of GTK3's combo with an entry, which GTK4 deprecated.
         self.tag_combo = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        self.tag_combo.set_name("meta-tag")
-        add_classes(self.tag_combo, "ds-inline-combo")
+        add_classes(self.tag_combo, "ds-inline-combo", "ds-text-accent")
         self.tag_entry = Gtk.Entry()
         add_classes(self.tag_entry, "ds-inline-entry", "ds-caption")
         self.tag_entry.set_placeholder_text("tag")

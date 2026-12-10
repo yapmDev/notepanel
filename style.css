@@ -4,10 +4,9 @@
    base.css holds every colour, the type scale and every component;
    widgets pick those up through their `ds-` classes, set in Python.
    What is left here is only what belongs to this app's layout:
-   padding, margins and widths, plus the one colour role (the editor's
-   tag field) that has no meaning outside it. A rule that describes a
-   kind of component rather than one spot in this layout belongs in
-   base.css instead.
+   padding, margins and widths. No colour, border, radius or state is
+   set here: the look is the one design every app shares, and a rule
+   that describes how something looks belongs in base.css instead.
 
    Sizes still come from base.css's closed set (spacing 2 4 8 12 16 20).
    ============================================================ */
@@ -61,18 +60,6 @@
    lines up with the body. */
 #meta-row {
     padding: 12px 16px 4px 16px;
-}
-
-/* The tag takes the same accent it has as a prefix in the notes list, on
-   every part of the field — the arrow included, in every state. */
-#meta-tag,
-#meta-tag entry,
-#meta-tag menubutton > button,
-#meta-tag menubutton > button:hover,
-#meta-tag menubutton > button:focus,
-#meta-tag menubutton > button:active,
-#meta-tag menubutton > button:checked {
-    color: @ds_accent;
 }
 
 #editor-text {

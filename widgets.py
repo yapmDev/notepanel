@@ -37,7 +37,7 @@ def _title_row(note: dict, *actions: Gtk.Widget, show_tag: bool = True) -> Gtk.B
         # The colon rides on the tag's own label rather than a separator widget
         # of its own — it belongs to the prefix and takes the prefix's colour.
         tag = Gtk.Label(label=f"{note['tag']} :", xalign=0)
-        add_classes(tag, "ds-text-accent", "ds-strong")
+        add_classes(tag, "ds-text-accent")
         tag.set_valign(Gtk.Align.BASELINE_CENTER)
         tag.set_ellipsize(Pango.EllipsizeMode.END)
         tag.set_max_width_chars(14)
