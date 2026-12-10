@@ -6,13 +6,13 @@ import settings as settings_mod
 
 # The size the panel opens at. Where it opens is the compositor's call — a
 # native Wayland window can't place itself — so only the size is ours: the
-# one the user last left it at, or else a share of the monitor they are
-# working on.
+# one the user last left it at, or else a share of the monitor it opens on.
 
-# The focused window's monitor is the Shell's to know. The Focus Monitor
+# Mutter centers a window being mapped on its current monitor, the one under
+# the pointer, and that monitor is the Shell's to know. The Focus Monitor
 # extension (focus-monitor@yapmdev, ~/Projects/gnome-focus-monitor) answers
-# over D-Bus on the Shell's own connection; without it, the first monitor
-# GDK lists decides.
+# over D-Bus (GetGeometry) on the Shell's own connection; without it,
+# the first monitor GDK lists decides.
 SHELL_BUS_NAME = "org.gnome.Shell"
 SHELL_OBJECT_PATH = "/org/gnome/Shell/Extensions/FocusMonitor"
 SHELL_INTERFACE = "dev.yapm.FocusMonitor1"

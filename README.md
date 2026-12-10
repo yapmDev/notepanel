@@ -14,7 +14,7 @@ A lightweight notes panel for Linux/GNOME. Notes are stored as plain Markdown fi
 
 ## Requirements
 
-- Linux / GNOME, X11 or XWayland
+- Linux / GNOME on Wayland
 - Python 3.12+
 - `gir1.2-webkit2-4.1` / `webkit2gtk4.1` / `webkit2gtk`
 
